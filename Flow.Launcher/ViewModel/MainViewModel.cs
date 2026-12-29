@@ -65,6 +65,7 @@ namespace Flow.Launcher.ViewModel
         };
 
         private bool _taskbarShownByFlow = false;
+        private int _visibilityVersion;
 
         #endregion
 
@@ -233,8 +234,11 @@ namespace Flow.Launcher.ViewModel
                 // it is not supposed to be false because it won't be complete
                 while (await channelReader.WaitToReadAsync())
                 {
-                    await Task.Delay(20);
-                    while (channelReader.TryRead(out var item))
+                    if (!channelReader.TryRead(out var item) || item.Token.IsCancellationRequested)
+                        continue;
+
+                    await item.WaitForBatchAsync();
+                    do
                     {
                         if (!item.Token.IsCancellationRequested)
                         {
@@ -258,8 +262,10 @@ namespace Flow.Launcher.ViewModel
                             queue[item.ID] = item;
                         }
                     }
+                    while (channelReader.TryPeek(out var next) && next.Token == item.Token &&
+                           channelReader.TryRead(out item));
 
-                    UpdateResultView(queue.Values);
+                    await UpdateResultViewAsync(queue.Values);
                     queue.Clear();
                 }
 
@@ -500,6 +506,11 @@ namespace Flow.Launcher.ViewModel
             {
                 return;
             }
+
+            if (!_isDialogJump && results == Results && !string.IsNullOrWhiteSpace(QueryText) &&
+                result.OriginQuery?.OriginalQuery is string origin && origin != QueryText &&
+                (_updateQuery?.OriginalQuery == QueryText || _updateToken.IsCancellationRequested))
+                return;
 
             // For Dialog Jump and left click mode, we need to navigate to the path
             if (_isDialogJump && Settings.DialogJumpResultBehaviour == DialogJumpResultBehaviours.LeftClick)
@@ -1365,6 +1376,7 @@ namespace Flow.Launcher.ViewModel
 
             // Create a Guid for this update session so that we can filter out in progress checking
             var updateGuid = Guid.NewGuid();
+            InitialResultBatch initialBatch = null;
 
             try
             {
@@ -1468,6 +1480,13 @@ namespace Flow.Launcher.ViewModel
                 }
                 else
                 {
+                    if (!searchDelay && !currentIsDialogJump)
+                    {
+                        var deferShortMiss = query.TrimmedQuery is { Length: 1 or 2 } &&
+                            string.IsNullOrEmpty(query.ActionKeyword) && Results.Visibility == Visibility.Visible;
+                        initialBatch = new InitialResultBatch(plugins.Count(p => !p.Metadata.Disabled), deferShortMiss);
+                    }
+
                     tasks = plugins.Select(plugin => plugin.Metadata.Disabled switch
                     {
                         false => QueryTaskAsync(plugin, currentCancellationToken),
@@ -1569,8 +1588,12 @@ namespace Flow.Launcher.ViewModel
 
                 App.API.LogDebug(ClassName, $"Update results for plugin <{plugin.Metadata.Name}>");
 
-                if (!_resultsUpdateChannelWriter.TryWrite(new ResultsForUpdate(resultsCopy, plugin.Metadata, query,
-                    token, reSelect)))
+                var update = new ResultsForUpdate(resultsCopy, plugin.Metadata, query, token, reSelect);
+                var written = initialBatch != null
+                    ? initialBatch.TryWrite(_resultsUpdateChannelWriter, update)
+                    : _resultsUpdateChannelWriter.TryWrite(update);
+
+                if (!written)
                 {
                     App.API.LogError(ClassName, "Unable to add item to Result Update Queue");
                 }
@@ -2061,13 +2084,21 @@ namespace Flow.Launcher.ViewModel
             if (App.LoadingOrExiting) return;
 
             // When application is exiting, the Application.Current will be null
-            Application.Current?.Dispatcher.Invoke(() =>
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher == null || dispatcher.HasShutdownStarted) return;
+
+            var version = Interlocked.Increment(ref _visibilityVersion);
+            dispatcher.Invoke(() =>
             {
+                if (version != Volatile.Read(ref _visibilityVersion)) return;
+
                 // When application is exiting, the Application.Current will be null
                 if (Application.Current?.MainWindow is MainWindow mainWindow)
                 {
                     // 📌 Remove DWM Cloak (Make the window visible normally)
                     Win32Helper.DWMSetCloakForWindow(mainWindow, false);
+                    if (!mainWindow.IsVisible && mainWindow.QueryTextBox.IsKeyboardFocused)
+                        _ = RestoreQueryFocusAsync(mainWindow, version);
 
                     // Set clock and search icon opacity
                     var opacity = (Settings.UseAnimation && !_isDialogJump) ? 0.0 : 1.0;
@@ -2085,29 +2116,50 @@ namespace Flow.Launcher.ViewModel
                         SearchIconVisibility = Visibility.Visible;
                     }
                 }
-            }, DispatcherPriority.Render);
 
-            // Update WPF properties
-            MainWindowVisibility = Visibility.Visible;
-            MainWindowVisibilityStatus = true;
-            VisibilityChanged?.Invoke(this, new VisibilityChangedEventArgs { IsVisible = true });
+                if (version != Volatile.Read(ref _visibilityVersion)) return;
 
-            // Switch keyboard layout
-            if (StartWithEnglishMode)
-            {
-                Win32Helper.SwitchToEnglishKeyboardLayout(true);
-            }
+                // Update WPF properties
+                MainWindowVisibility = Visibility.Visible;
+                MainWindowVisibilityStatus = true;
+                VisibilityChanged?.Invoke(this, new VisibilityChangedEventArgs { IsVisible = true });
 
-            // Show the taskbar if the setting is enabled
-            if (Settings.ShowTaskbarWhenInvoked && !_taskbarShownByFlow)
-            {
-                Win32Helper.ShowTaskbar();
-                _taskbarShownByFlow = true;
-            }
+                if (version != Volatile.Read(ref _visibilityVersion)) return;
+
+                // Switch keyboard layout
+                if (StartWithEnglishMode)
+                {
+                    Win32Helper.SwitchToEnglishKeyboardLayout(true);
+                }
+
+                // Show the taskbar if the setting is enabled
+                if (Settings.ShowTaskbarWhenInvoked && !_taskbarShownByFlow)
+                {
+                    Win32Helper.ShowTaskbar();
+                    _taskbarShownByFlow = true;
+                }
+            }, dispatcher.CheckAccess() ? DispatcherPriority.Send : DispatcherPriority.Render);
+        }
+
+        private async Task RestoreQueryFocusAsync(MainWindow window, int version)
+        {
+            await Dispatcher.Yield(DispatcherPriority.Loaded);
+            if (version == Volatile.Read(ref _visibilityVersion) && window.IsActive && window.IsVisible &&
+                Keyboard.FocusedElement == null && !IsDialogJumpWindowUnderDialog())
+                window.QueryTextBox.Focus();
         }
 
         public async void Hide(bool reset = true)
         {
+            var version = Interlocked.Increment(ref _visibilityVersion);
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher == null || dispatcher.HasShutdownStarted) return;
+            if (!dispatcher.CheckAccess())
+                await new DispatcherSynchronizationContext(dispatcher, DispatcherPriority.Render);
+            if (version != Volatile.Read(ref _visibilityVersion)) return;
+
+            MainWindowVisibilityStatus = false;
+
             if (reset)
             {
                 lastHistoryIndex = 1;
@@ -2115,6 +2167,7 @@ namespace Flow.Launcher.ViewModel
                 if (ExternalPreviewVisible)
                 {
                     await CloseExternalPreviewAsync();
+                    if (version != Volatile.Read(ref _visibilityVersion)) return;
                 }
 
                 BackToQueryResults();
@@ -2123,6 +2176,7 @@ namespace Flow.Launcher.ViewModel
                 {
                     case LastQueryMode.Empty:
                         await ChangeQueryTextAsync(string.Empty);
+                        if (version != Volatile.Read(ref _visibilityVersion)) return;
                         break;
                     case LastQueryMode.Preserved:
                     case LastQueryMode.Selected:
@@ -2135,6 +2189,7 @@ namespace Flow.Launcher.ViewModel
                         if (!string.IsNullOrEmpty(newQuery))
                             newQuery += " ";
                         await ChangeQueryTextAsync(newQuery);
+                        if (version != Volatile.Read(ref _visibilityVersion)) return;
 
                         if (Settings.LastQueryMode == LastQueryMode.ActionKeywordSelected)
                             LastQuerySelected = false;
@@ -2142,29 +2197,27 @@ namespace Flow.Launcher.ViewModel
                 }
             }
 
-            // When application is exiting, the Application.Current will be null
-            Application.Current?.Dispatcher.Invoke(() =>
+            if (version != Volatile.Read(ref _visibilityVersion)) return;
+            if (Application.Current?.MainWindow is MainWindow mainWindow)
             {
-                // When application is exiting, the Application.Current will be null
-                if (Application.Current?.MainWindow is MainWindow mainWindow)
-                {
-                    // Set clock and search icon opacity
-                    var opacity = (Settings.UseAnimation && !_isDialogJump) ? 0.0 : 1.0;
-                    ClockPanelOpacity = opacity;
-                    SearchIconOpacity = opacity;
+                // Set clock and search icon opacity
+                var opacity = (Settings.UseAnimation && !_isDialogJump) ? 0.0 : 1.0;
+                ClockPanelOpacity = opacity;
+                SearchIconOpacity = opacity;
 
-                    // Set clock and search icon visibility
-                    ClockPanelVisibility = Visibility.Hidden;
-                    SearchIconVisibility = Visibility.Hidden;
+                // Set clock and search icon visibility
+                ClockPanelVisibility = Visibility.Hidden;
+                SearchIconVisibility = Visibility.Hidden;
 
-                    // Force UI update
-                    mainWindow.ClockPanel.UpdateLayout();
-                    mainWindow.SearchIcon.UpdateLayout();
+                // Force UI update
+                mainWindow.ClockPanel.UpdateLayout();
+                mainWindow.SearchIcon.UpdateLayout();
 
-                    // 📌 Apply DWM Cloak (Completely hide the window)
-                    Win32Helper.DWMSetCloakForWindow(mainWindow, true);
-                }
-            }, DispatcherPriority.Render);
+                // 📌 Apply DWM Cloak (Completely hide the window)
+                Win32Helper.DWMSetCloakForWindow(mainWindow, true);
+            }
+
+            if (version != Volatile.Read(ref _visibilityVersion)) return;
 
             // Switch keyboard layout
             if (StartWithEnglishMode)
@@ -2182,8 +2235,9 @@ namespace Flow.Launcher.ViewModel
             // Delay for a while to make sure clock will not flicker
             await Task.Delay(50);
 
+            if (version != Volatile.Read(ref _visibilityVersion)) return;
+
             // Update WPF properties
-            MainWindowVisibilityStatus = false;
             MainWindowVisibility = Visibility.Collapsed;
             VisibilityChanged?.Invoke(this, new VisibilityChangedEventArgs { IsVisible = false });
         }
@@ -2203,7 +2257,7 @@ namespace Flow.Launcher.ViewModel
         /// <summary>
         /// To avoid deadlock, this method should not be called from main thread
         /// </summary>
-        public void UpdateResultView(ICollection<ResultsForUpdate> resultsForUpdates)
+        private async Task UpdateResultViewAsync(ICollection<ResultsForUpdate> resultsForUpdates)
         {
             if (!resultsForUpdates.Any())
                 return;
@@ -2270,7 +2324,7 @@ namespace Flow.Launcher.ViewModel
             // it should be the same for all results
             bool reSelect = resultsForUpdates.First().ReSelectFirstResult;
 
-            Results.AddResults(resultsForUpdates, token, reSelect);
+            await Results.AddResultsAsync(resultsForUpdates, token, reSelect);
         }
 
         [System.Diagnostics.CodeAnalysis.SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "<Pending>")]

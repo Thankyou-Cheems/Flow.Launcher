@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
@@ -184,43 +185,70 @@ namespace Flow.Launcher.ViewModel
             UpdateResults(newResults);
         }
 
-        /// <summary>
-        /// To avoid deadlock, this method should not called from main thread
-        /// </summary>
-        public void AddResults(ICollection<ResultsForUpdate> resultsForUpdates, CancellationToken token, bool reselect = true)
+        public async Task AddResultsAsync(ICollection<ResultsForUpdate> resultsForUpdates, CancellationToken token, bool reselect = true)
         {
-            // Since NewResults may need to clear existing results, do not check token cancellation after this point
-            var newResults = NewResults(resultsForUpdates);
+            var mustClear = resultsForUpdates.Any(update => update.ShouldClearExistingResults);
+            if (!mustClear && token.IsCancellationRequested)
+                return;
 
-            UpdateResults(newResults, reselect, token);
+            List<ResultViewModel> newResults;
+            lock (_collectionLock)
+            {
+                if (!mustClear && resultsForUpdates.All(update => update.Results.Count == 0))
+                {
+                    if (Results.Count == 0 ? Visibility != Visibility.Visible :
+                        !Results.Any(row => resultsForUpdates.Any(update => update.ID == row.Result.PluginID)))
+                        return;
+                }
+
+                newResults = token.IsCancellationRequested ? [] : NewResults(resultsForUpdates);
+            }
+
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher == null || dispatcher.CheckAccess())
+                Apply();
+            else if (!dispatcher.HasShutdownStarted)
+            {
+                try
+                {
+                    await dispatcher.InvokeAsync(Apply, System.Windows.Threading.DispatcherPriority.DataBind);
+                }
+                catch (TaskCanceledException) when (dispatcher.HasShutdownStarted)
+                {
+                    return;
+                }
+            }
+
+            void Apply()
+            {
+                if (!token.IsCancellationRequested)
+                    UpdateResults(newResults, reselect);
+                else if (mustClear)
+                    UpdateResults([], false);
+            }
         }
 
-        private void UpdateResults(List<ResultViewModel> newResults, bool reselect = true, CancellationToken token = default)
+        private void UpdateResults(List<ResultViewModel> newResults, bool reselect = true)
         {
             lock (_collectionLock)
             {
-                // update UI in one run, so it can avoid UI flickering
-                Results.Update(newResults, token);
-                if (reselect && Results.Any())
-                    SelectedItem = Results[0];
-            }
-
-            if (token.IsCancellationRequested)
-                return;
-
-            switch (Visibility)
-            {
-                case Visibility.Collapsed when Results.Count > 0:
-                    if (_mainVM == null || // The results are for preview only in appearance page
-                        _mainVM.ResultsSelected(this)) // The results are selected
-                    {
-                        SelectedIndex = 0;
-                        Visibility = Visibility.Visible;
-                    }
-                    break;
-                case Visibility.Visible when Results.Count == 0:
+                Results.Update(newResults);
+                if (Results.Count == 0)
+                {
+                    SelectedItem = null;
+                    SelectedIndex = -1;
                     Visibility = Visibility.Collapsed;
-                    break;
+                    return;
+                }
+
+                if (reselect)
+                    SelectedItem = Results[0];
+
+                if (Visibility == Visibility.Collapsed && (_mainVM == null || _mainVM.ResultsSelected(this)))
+                {
+                    SelectedIndex = 0;
+                    Visibility = Visibility.Visible;
+                }
             }
         }
 
@@ -295,38 +323,11 @@ namespace Flow.Launcher.ViewModel
 
         public class ResultCollection : List<ResultViewModel>, INotifyCollectionChanged
         {
-            private long editTime = 0;
-
             public event NotifyCollectionChangedEventHandler CollectionChanged;
 
             protected void OnCollectionChanged(NotifyCollectionChangedEventArgs e)
             {
                 CollectionChanged?.Invoke(this, e);
-            }
-
-            private void BulkAddAll(List<ResultViewModel> resultViews, CancellationToken token = default)
-            {
-                AddRange(resultViews);
-
-                // can return because the list will be cleared next time updated, which include a reset event
-                if (token.IsCancellationRequested)
-                    return;
-
-                // manually update event
-                // wpf use DirectX / double buffered already, so just reset all won't cause ui flickering
-                OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
-            }
-
-            private void AddAll(List<ResultViewModel> Items, CancellationToken token = default)
-            {
-                for (int i = 0; i < Items.Count; i++)
-                {
-                    var item = Items[i];
-                    if (token.IsCancellationRequested)
-                        return;
-                    Add(item);
-                    OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Add, item, i));
-                }
             }
 
             public void RemoveAll(int Capacity = 512)
@@ -338,42 +339,16 @@ namespace Flow.Launcher.ViewModel
                 OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
             }
 
-            /// <summary>
-            /// Update the results collection with new results, try to keep identical results
-            /// </summary>
-            /// <param name="newItems"></param>
             public void Update(List<ResultViewModel> newItems, CancellationToken token = default)
             {
-                // Since NewResults may need to clear existing results, so we cannot check token cancellation here
-                if (Count == 0 && newItems.Count == 0)
+                if (token.IsCancellationRequested || ReferenceEquals(newItems, this) || Count == 0 && newItems.Count == 0)
                     return;
 
-                if (editTime < 10 || newItems.Count < 30)
-                {
-                    if (Count != 0) RemoveAll(newItems.Count);
-
-                    // After results are removed, we need to check the token cancellation
-                    // so that we will not add new items from the cancelled queries
-                    if (token.IsCancellationRequested) return;
-
-                    AddAll(newItems, token);
-                    editTime++;
-                }
-                else
-                {
-                    Clear();
-
-                    // After results are removed, we need to check the token cancellation
-                    // so that we will not add new items from the cancelled queries
-                    if (token.IsCancellationRequested) return;
-
-                    BulkAddAll(newItems, token);
-                    if (Capacity > 8000 && newItems.Count < 3000)
-                    {
-                        Capacity = newItems.Count;
-                    }
-                    editTime++;
-                }
+                Clear();
+                if (Capacity > 8000 && newItems.Count < 3000)
+                    Capacity = newItems.Count;
+                AddRange(newItems);
+                OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
             }
         }
     }
